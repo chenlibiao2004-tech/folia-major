@@ -204,4 +204,20 @@ describe('where the local tab says the lyrics come from', () => {
         expect(resolveLocalLyricOrigin(song({ matchedIsPureMusic: true }), 'online', 'local')).toBe('pure-music');
         expect(resolveLocalLyricOrigin(song(), null, 'local')).toBe('none');
     });
+
+    it('names lyrics a mod supplied after the load ended with none as the mod\'s, whatever the player loaded', () => {
+        expect(resolveLocalLyricOrigin(song(), null, 'local', true)).toBe('mod');
+        // Found to be instrumental online, and a mod has lyrics for it all the same.
+        expect(resolveLocalLyricOrigin(song({ matchedIsPureMusic: true }), 'online', 'local', true)).toBe('mod');
+    });
+
+    it('names a song with no lyrics whose automatic search stopped after misses in a row, and only such a song', () => {
+        expect(resolveLocalLyricOrigin(song(), null, 'local', false, true)).toBe('stopped');
+        expect(resolveLocalLyricOrigin(song(), 'online', 'local', false, true)).toBe('stopped');
+        // Lyrics of its own, an instrumental mark or a mod's lyrics are what the row names, stopped or not.
+        expect(resolveLocalLyricOrigin(song({ hasEmbeddedLyrics: true }), 'embedded', 'local', false, true)).toBe('embedded');
+        expect(resolveLocalLyricOrigin(song({ markedPureMusic: true }), null, 'local', false, true)).toBe('pure-music');
+        expect(resolveLocalLyricOrigin(song(), null, 'local', true, true)).toBe('mod');
+        expect(resolveLocalLyricOrigin(song(), null, 'local', false, false)).toBe('none');
+    });
 });

@@ -7,7 +7,10 @@ import { getLyricProviderLabel } from '../../utils/lyrics/lyricSourceLabels';
 import { detectLyricFileIssues } from '../../utils/lyrics/lyricFileIssues';
 import { getLocalSong } from '../../services/db';
 import { getLocalLibraryAssignment } from '../../services/localLibraryEntityRepository';
+import { isLocalSongLyricSearchStopped } from '../../services/localLyricsMatch';
+import { isSuppliedForNoLyrics } from '../../services/hostExtensionHooks';
 import {
+    LOCAL_LYRIC_SEARCH_STOP_EVENT,
     LOCAL_MUSIC_UPDATED_EVENT,
     LOCAL_SONGS_PATCHED_EVENT,
     type LocalSongsPatchedDetail,
@@ -20,6 +23,7 @@ import { useLyricSettingsStore } from '../../stores/useLyricSettingsStore';
 import SourceTab from './SourceTab';
 import { EmptyState } from './shell/EmptyState';
 import { getEditableLocalSongId } from '../app/local-song-edit/localSongEdit';
+import { useCrossSourceParticipants } from '../../hooks/useCrossSourceParticipants';
 import { LocalSongMetadataGroup } from './local/LocalSongMetadataGroup';
 import {
     listLocalLyricSources,
@@ -49,6 +53,8 @@ type LoadedLocalSong = {
     songId: string;
     data: LocalSong | null;
     assignment?: LocalLibraryAssignment;
+    /** Its automatic lyric search is stopped after misses in a row (services/localLyricSearchStop.ts). */
+    lyricSearchStopped?: boolean;
 };
 
 const formatBytes = (bytes: number) => {
@@ -86,6 +92,8 @@ const lyricOriginText = (song: LocalSong, origin: LocalLyricOrigin, t: TFunction
             return source ? `${how} · ${source}` : how;
         }
         case 'pure-music': return t('localMusic.statusPureMusic');
+        case 'mod': return t('localMusic.lyricOriginMod');
+        case 'stopped': return t('localMusic.lyricOriginSearchStopped');
         case 'none': return t('localMusic.statusNone');
     }
 };
@@ -103,11 +111,17 @@ const LocalTab: React.FC<LocalTabProps> = ({
 }) => {
     const { t } = useTranslation();
     const activeSource = usePlaybackStore(state => state.activeLocalLyricsSource);
+    const lyricsFromMod = usePlaybackStore(state => isSuppliedForNoLyrics(state.lyrics));
     const localLyricsPriority = useLyricSettingsStore(state => state.localLyricsPriority);
 
     const [loaded, setLoaded] = useState<LoadedLocalSong | null>(null);
     // Counts the library's word that this song's record or assignment changed; each one reads them again.
     const [revision, setRevision] = useState(0);
+    // Whether the song's lyric search is stopped depends on the sources it would ask: one that joins lets it go again.
+    // Read again when they come or go (a fallback turned on or off shows on the next read).
+    const lyricSearchSources = useCrossSourceParticipants('lyrics').ready.join();
+    // "Best lyric" turned on lets it go too.
+    const autoUseBestLyric = useLyricSettingsStore(state => state.autoUseBestLyric);
     const localSongId = currentSong.localRef?.songId;
     const isLocalSong = isLocalPlaybackSong(currentSong);
     const editableLocalSongId = getEditableLocalSongId(currentSong);
@@ -128,9 +142,11 @@ const LocalTab: React.FC<LocalTabProps> = ({
         };
         window.addEventListener(LOCAL_MUSIC_UPDATED_EVENT, reread);
         window.addEventListener(LOCAL_SONGS_PATCHED_EVENT, rereadIfThisSong);
+        window.addEventListener(LOCAL_LYRIC_SEARCH_STOP_EVENT, rereadIfThisSong);
         return () => {
             window.removeEventListener(LOCAL_MUSIC_UPDATED_EVENT, reread);
             window.removeEventListener(LOCAL_SONGS_PATCHED_EVENT, rereadIfThisSong);
+            window.removeEventListener(LOCAL_LYRIC_SEARCH_STOP_EVENT, rereadIfThisSong);
         };
     }, [localSongId]);
 
@@ -146,9 +162,16 @@ const LocalTab: React.FC<LocalTabProps> = ({
                 console.warn('[LocalTab] Reading the song\'s assignment failed:', error);
                 return undefined;
             }),
-        ]).then(([data, readAssignment]) => {
+        ]).then(async ([data, readAssignment]) => {
+            // Whether its lyric search is stopped reads what the search would ask now; a failure to tell says no.
+            const lyricSearchStopped = data
+                ? await isLocalSongLyricSearchStopped(data).catch((error: unknown) => {
+                    console.warn('[LocalTab] Reading whether the song\'s lyric search is stopped failed:', error);
+                    return false;
+                })
+                : false;
             if (active) {
-                setLoaded({ songId: localSongId, data: data ?? null, assignment: readAssignment });
+                setLoaded({ songId: localSongId, data: data ?? null, assignment: readAssignment, lyricSearchStopped });
             }
         }, (error: unknown) => {
             // Unreadable: the tab says the song is not in the library rather than keep another song's record. Read again
@@ -161,7 +184,7 @@ const LocalTab: React.FC<LocalTabProps> = ({
         return () => { active = false; };
     // A lyric source change keeps the same song id; the controller refreshes the current-song snapshot after persisting
     // it, and that is read again here too.
-    }, [localSongId, currentSong, revision]);
+    }, [localSongId, currentSong, revision, lyricSearchSources, autoUseBestLyric]);
 
     const lyricSources = useMemo(() => (
         localData ? listLocalLyricSources(localData).map(key => ({ key, label: lyricSourceLabel(localData, key, t) })) : []
@@ -192,7 +215,15 @@ const LocalTab: React.FC<LocalTabProps> = ({
         );
     }
 
-    const lyricOrigin = lyricOriginText(localData, resolveLocalLyricOrigin(localData, activeSource, localLyricsPriority), t);
+    const lyricOriginKind = resolveLocalLyricOrigin(
+        localData,
+        activeSource,
+        localLyricsPriority,
+        lyricsFromMod,
+        loaded?.lyricSearchStopped === true,
+    );
+    const lyricOrigin = lyricOriginText(localData, lyricOriginKind, t);
+    const lyricOriginTitle = lyricOriginKind === 'stopped' ? t('localMusic.lyricOriginSearchStoppedHint') : undefined;
     // Several sources are a choice, which names them but not how the one in use came: that goes under the row's
     // name. One source or none is named by where it comes from, in the row itself.
     const isLyricChoice = lyricSources.length > 1;
@@ -215,9 +246,9 @@ const LocalTab: React.FC<LocalTabProps> = ({
             <SourceTab
                 key={localSongId}
                 // A lone entry is shown as a name, not as a choice, so its key is never picked.
-                lyricSources={isLyricChoice ? lyricSources : [{ key: lyricSources[0]?.key ?? 'online', label: lyricOrigin }]}
+                lyricSources={isLyricChoice ? lyricSources : [{ key: lyricSources[0]?.key ?? 'online', label: lyricOrigin, title: lyricOriginTitle }]}
                 activeLyricSource={activeSource}
-                lyricHint={isLyricChoice ? lyricOrigin : undefined}
+                lyricHint={isLyricChoice ? <span title={lyricOriginTitle}>{lyricOrigin}</span> : undefined}
                 onChangeLyricSource={onChangeLyricsSource}
                 onMatchOnline={onMatchOnline}
                 onImportLyrics={(content, fileName) => onUpdateLocalLyrics(content, false, fileName)}
